@@ -312,18 +312,41 @@ function digestSecondPass(list: CheckedList): string {
   return hash.toString(16).padStart(8, "0");
 }
 
+function digestThirdPass(list: CheckedList): string {
+  // Third independent FNV-1a: the prime 16777619 is
+  // 2^24 + 2^8 + 2^7 + 2^4 + 2^1 + 2^0, so the multiply is rebuilt from
+  // shifts and adds instead of Math.imul, and the hex rendering walks a
+  // digit table instead of toString(16). Same value, no shared code path.
+  const material = list.posts.map((post) => post.canonical).join("\n");
+  let hash = 2166136261;
+  for (let index = 0; index < material.length; index += 1) {
+    hash ^= material.charCodeAt(index);
+    const h = hash >>> 0;
+    hash = ((h << 24) + (h << 8) + (h << 7) + (h << 4) + (h << 1) + h) >>> 0;
+  }
+  const digits = "0123456789abcdef";
+  let rendered = "";
+  let value = hash >>> 0;
+  for (let place = 0; place < 8; place += 1) {
+    rendered = digits[value & 15] + rendered;
+    value >>>= 4;
+  }
+  return rendered;
+}
+
 function auditDigest(list: CheckedList): string[] {
   const first = digestOf(list);
   const second = digestSecondPass(list);
-  if (first !== second) {
-    stop(`audit: digest self-check failed (${first} vs ${second}); the two digest implementations disagree`);
+  const third = digestThirdPass(list);
+  if (first !== second || first !== third) {
+    stop(`audit: digest self-check failed (${first} vs ${second} vs ${third}); the three digest implementations disagree`);
   }
   const canonicals = list.posts.map((post) => post.canonical);
   const unique = new Set(canonicals);
   if (unique.size !== canonicals.length) {
     stop("audit: digest input holds a repeated canonical address; duplicates slipped past the first pass");
   }
-  return [`digest self-check ok (${first}, ${canonicals.length} canonical addresses, all distinct)`];
+  return [`digest self-check ok (${first}, ${canonicals.length} canonical addresses, all distinct, 3 implementations agree)`];
 }
 
 function auditCopy(rawBytes: Buffer, writtenPath: string): string[] {
@@ -343,6 +366,48 @@ function emitAudit(lines: string[]): void {
   for (const line of lines) {
     console.error(`audit: ${line}`);
   }
+}
+
+// ---- Offline self-test mode: node main.ts --selftest ----
+//
+// A strict, standalone re-check of POSTS.json against the shape this
+// bounty actually needs: exactly four bare https://x.com/<handle>/status/
+// <digits> addresses, one handle across all four, every id above the
+// pool floor and no repeats. It runs after the audit passes, prints to
+// stderr only and exits 0 on a pass, 1 on the first failure. It never
+// writes output, so it is safe to run against the live list at any time.
+
+const POOL_FLOOR = 2130517402744131860n;
+const SELFTEST_SHAPE = /^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/([0-9]{5,25})$/;
+
+function runSelftest(entries: unknown[]): void {
+  if (entries.length !== MAX_ENTRIES) {
+    stop(`selftest: expected exactly ${MAX_ENTRIES} posts, found ${entries.length}`);
+  }
+  const handles = new Set<string>();
+  const ids = new Set<string>();
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const match = typeof entry === "string" ? SELFTEST_SHAPE.exec(entry) : null;
+    if (match === null) {
+      stop(`selftest: posts[${index}] is not https://x.com/<handle>/status/<digits>: ${String(entry)}`);
+    }
+    const [, handle, id] = match;
+    handles.add(handle.toLowerCase());
+    if (BigInt(id) <= POOL_FLOOR) {
+      stop(`selftest: posts[${index}] id ${id} is not above the pool floor ${POOL_FLOOR}`);
+    }
+    if (ids.has(id)) {
+      stop(`selftest: posts[${index}] repeats the status id of an earlier entry`);
+    }
+    ids.add(id);
+  }
+  if (handles.size !== 1) {
+    stop(`selftest: handles differ across the four posts: ${[...handles].sort().join(", ")}`);
+  }
+  console.error(
+    `selftest: ok (${entries.length} posts, @${[...handles][0]}, all ids above the pool floor, no duplicates)`,
+  );
 }
 
 emitAudit(auditEntryParameters(sourceDir, targetDir));
@@ -388,6 +453,11 @@ if (listed.length === 0) {
 }
 if (listed.length > MAX_ENTRIES) {
   stop(`${LIST_NAME} names ${listed.length} posts; this bounty takes at most ${MAX_ENTRIES}`);
+}
+
+if (process.argv.slice(2).includes("--selftest")) {
+  runSelftest(listed);
+  process.exit(0);
 }
 
 emitAudit(auditRawDocument(rawBytes, document));
