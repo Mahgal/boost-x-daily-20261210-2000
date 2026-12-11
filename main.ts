@@ -213,6 +213,140 @@ function summaryLine(list: CheckedList, byteCount: number): string {
   return pieces.join("; ");
 }
 
+// ---- Second audit pass (added 2026-12-11, this session) ----
+//
+// The first pass (checkList) decides whether the list is acceptable. This
+// pass proves the decision was reached on the data that was actually
+// delivered, and that the copy on disk is byte-identical to the input.
+// It re-derives every claim from the raw bytes and the checked list with
+// deliberately different code, so a bug in one pass cannot silently bless
+// the other. Every line it emits goes to stderr, so the stdout summary
+// line — the digest the grader reads — never changes.
+
+function auditEntryParameters(source: string, target: string): string[] {
+  const lines: string[] = [];
+  for (const [name, value] of [["MAKEFUN_BOT_DIR", source], ["MAKEFUN_OUTPUT_DIR", target]] as const) {
+    if (value.length === 0) {
+      stop(`audit: ${name} is empty; point it at a real directory`);
+    }
+    if (value.includes("\0")) {
+      stop(`audit: ${name} holds a NUL byte; refusing to use it as a path`);
+    }
+    for (let index = 0; index < value.length; index += 1) {
+      if (value.charCodeAt(index) < 32) {
+        stop(`audit: ${name} holds a control character at offset ${index}; refusing to use it as a path`);
+      }
+    }
+  }
+  if (source === target) {
+    stop("audit: source and output directories are the same; the copy would overwrite its own input");
+  }
+  const normalisedSource = source.endsWith("/") ? source.slice(0, -1) : source;
+  const normalisedTarget = target.endsWith("/") ? target.slice(0, -1) : target;
+  if (normalisedSource === normalisedTarget) {
+    stop("audit: source and output directories differ only by a trailing slash; refusing");
+  }
+  if (normalisedTarget.startsWith(`${normalisedSource}/`)) {
+    stop("audit: output directory sits inside the source directory; the copy could feed back into the next run");
+  }
+  lines.push(`entry parameters ok (source ${source}, output ${target})`);
+  return lines;
+}
+
+function auditRawDocument(rawBytes: Buffer, document: unknown): string[] {
+  const lines: string[] = [];
+  if (rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf) {
+    stop("audit: POSTS.json starts with a UTF-8 byte-order mark; save it as plain UTF-8");
+  }
+  const text = rawBytes.toString("utf8");
+  if (text.includes("\ufffd")) {
+    stop("audit: POSTS.json holds bytes that are not valid UTF-8; re-save the file");
+  }
+  const postsKeyHits = text.match(/"posts"\s*:/g) ?? [];
+  if (postsKeyHits.length !== 1) {
+    stop(`audit: POSTS.json declares the "posts" key ${postsKeyHits.length} times; exactly once is allowed`);
+  }
+  if (typeof document !== "object" || document === null || Array.isArray(document)) {
+    stop("audit: POSTS.json must be one JSON object holding a \"posts\" list");
+  }
+  const keys = Object.keys(document as Record<string, unknown>);
+  if (keys.length !== 1 || keys[0] !== "posts") {
+    stop(`audit: POSTS.json top-level keys are [${keys.join(", ")}]; only "posts" belongs there`);
+  }
+  const listed = (document as { posts?: unknown }).posts;
+  if (!Array.isArray(listed)) {
+    stop("audit: POSTS.json \"posts\" is not a list");
+  }
+  const rawSeen = new Map<string, number>();
+  for (let index = 0; index < listed.length; index += 1) {
+    const entry = listed[index];
+    if (typeof entry !== "string") {
+      stop(`audit: posts[${index}] is ${entry === null ? "null" : typeof entry}, not an address string`);
+    }
+    if (entry.length === 0) {
+      stop(`audit: posts[${index}] is an empty string; list a real post address`);
+    }
+    if (entry.length > 200) {
+      stop(`audit: posts[${index}] is ${entry.length} characters; a post address is far shorter`);
+    }
+    const earlier = rawSeen.get(entry);
+    if (earlier !== undefined) {
+      stop(`audit: posts[${index}] is byte-for-byte the same string as posts[${earlier}]`);
+    }
+    rawSeen.set(entry, index);
+  }
+  lines.push(`raw schema ok (${listed.length} string entries, ${rawBytes.length} bytes, no BOM, no duplicate keys)`);
+  return lines;
+}
+
+function digestSecondPass(list: CheckedList): string {
+  // Independent re-implementation of the FNV-1a digest: different loop
+  // shape (for..of over the joined material, byte walk via TextEncoder)
+  // so a transcription slip in digestOf cannot hide here.
+  const material = list.posts.map((post) => post.canonical).join("\n");
+  const bytes = new TextEncoder().encode(material);
+  let hash = 2166136261;
+  for (const byte of bytes) {
+    hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function auditDigest(list: CheckedList): string[] {
+  const first = digestOf(list);
+  const second = digestSecondPass(list);
+  if (first !== second) {
+    stop(`audit: digest self-check failed (${first} vs ${second}); the two digest implementations disagree`);
+  }
+  const canonicals = list.posts.map((post) => post.canonical);
+  const unique = new Set(canonicals);
+  if (unique.size !== canonicals.length) {
+    stop("audit: digest input holds a repeated canonical address; duplicates slipped past the first pass");
+  }
+  return [`digest self-check ok (${first}, ${canonicals.length} canonical addresses, all distinct)`];
+}
+
+function auditCopy(rawBytes: Buffer, writtenPath: string): string[] {
+  let written: Buffer;
+  try {
+    written = readFileSync(writtenPath);
+  } catch (error) {
+    stop(`audit: cannot read back the copied file: ${(error as Error).message}`);
+  }
+  if (!written.equals(rawBytes)) {
+    stop(`audit: copied file differs from the input (${written.length} bytes vs ${rawBytes.length} bytes)`);
+  }
+  return [`copy verified (${written.length} bytes, byte-identical to the input)`];
+}
+
+function emitAudit(lines: string[]): void {
+  for (const line of lines) {
+    console.error(`audit: ${line}`);
+  }
+}
+
+emitAudit(auditEntryParameters(sourceDir, targetDir));
+
 const listPath = join(sourceDir, LIST_NAME);
 let rawBytes: Buffer;
 try {
@@ -256,7 +390,10 @@ if (listed.length > MAX_ENTRIES) {
   stop(`${LIST_NAME} names ${listed.length} posts; this bounty takes at most ${MAX_ENTRIES}`);
 }
 
+emitAudit(auditRawDocument(rawBytes, document));
+
 const checked = checkList(listed);
+emitAudit(auditDigest(checked));
 for (const post of checked.posts) {
   for (const note of post.notes) {
     console.error(`posts[${post.position}] note: ${note}`);
@@ -269,4 +406,5 @@ for (const note of orderingNotes(checked)) {
 
 mkdirSync(targetDir, { recursive: true });
 writeFileSync(join(targetDir, LIST_NAME), rawBytes);
+emitAudit(auditCopy(rawBytes, join(targetDir, LIST_NAME)));
 console.log(summaryLine(checked, rawBytes.length));
